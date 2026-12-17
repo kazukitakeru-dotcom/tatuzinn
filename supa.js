@@ -208,18 +208,24 @@ function createSupa(store) {
   const ts  = ms => new Date(ms).toISOString();
   const ms  = s  => (s ? Date.parse(s) : 0);
 
-  /* ── 取得: 3つのテーブルを v2 データ構造に組み立てる ── */
-  async function pull() {
+  /* ── 取得: 3つのテーブルを v2 データ構造に組み立てる ──
+     pullWithMeta は、分野の構造の行を読んだ時刻（stateAt）も返す。
+     pushState に渡すと「読んでから書くまでに他の端末が書いていたら書かない」になる。 */
+  async function pull() { return (await pullWithMeta()).data; }
+
+  async function pullWithMeta() {
     const [stateRows, sessionRows, liveRows] = await Promise.all([
       rest('tatsujin_state?select=doc,updated_at&limit=1'),
       restAll('tatsujin_sessions?select=id,field,started_at,ended_at,hours,device_id&order=started_at.desc,id.asc'),
       rest('tatsujin_live?select=device_id,device_name,field,started_at,active,updated_at'),
     ]);
 
+    const stateAt = (stateRows && stateRows[0] && stateRows[0].updated_at) || null;
     const doc = (stateRows && stateRows[0] && stateRows[0].doc) || {};
     const d = _SK.normalizeData(doc);
 
     (sessionRows || []).forEach(r => {
+      if (d.deletedSessions[r.id]) return;  // 消した記録（行の削除がまだ届いていないもの）
       // 行には保存当時の分野名が入っているので、改名をたどって今の名前に直す
       const name = _SK.resolveFieldName(d, r.field);
       const f = name ? d.fields[name] : null;
@@ -243,11 +249,15 @@ function createSupa(store) {
       };
     });
 
-    return _SK.normalizeData(d);
+    return { data: _SK.normalizeData(d), stateAt };
   }
 
-  /* ── 送信: 分野の構造（セッションは含めない小さな箱） ── */
-  async function pushState(data) {
+  /* ── 送信: 分野の構造（セッションは含めない小さな箱） ──
+     expectedAt を渡さなければ今までどおり丸ごと上書き。
+     渡すと（pullWithMeta の stateAt）、その時刻のままの行だけを書き換え、
+     他の端末が先に書いていたら何もせず false を返す（呼び出し側で読み直して合わせ直す）。
+     null は「まだ行が無かった」の意味で、行が無いときだけ作る。 */
+  async function pushState(data, expectedAt) {
     const fields = {};
     Object.entries(data.fields || {}).forEach(([name, f]) => {
       fields[name] = { created: f.created, order: f.order, legacy: f.legacy, sessions: [] };
@@ -257,9 +267,26 @@ function createSupa(store) {
       devices: data.devices,
       fields,
       deletedFields: data.deletedFields,
+      deletedSessions: data.deletedSessions || {},
       renames: data.renames,
       updatedAt: data.updatedAt,
     };
+    if (expectedAt === null) {
+      const rows = await rest('tatsujin_state?on_conflict=user_id&select=user_id', {
+        method: 'POST',
+        prefer: 'resolution=ignore-duplicates,return=representation',
+        body: JSON.stringify([{ user_id: uid(), doc }]),
+      });
+      return Array.isArray(rows) && rows.length > 0;
+    }
+    if (expectedAt !== undefined) {
+      const rows = await rest(`tatsujin_state?user_id=eq.${uid()}&updated_at=eq.${encodeURIComponent(expectedAt)}&select=user_id`, {
+        method: 'PATCH',
+        prefer: 'return=representation',
+        body: JSON.stringify({ doc }),
+      });
+      return Array.isArray(rows) && rows.length > 0;
+    }
     await rest('tatsujin_state?on_conflict=user_id', {
       method: 'POST',
       prefer: 'resolution=merge-duplicates,return=minimal',
@@ -267,6 +294,7 @@ function createSupa(store) {
       // 端末の時計で入れると、時計がずれた端末の「最後に見た時刻」が狂う。
       body: JSON.stringify([{ user_id: uid(), doc }]),
     });
+    return true;
   }
 
   /* ── 送信: セッション（同じIDは上書きされるだけなので何度送っても安全） ── */
@@ -312,6 +340,16 @@ function createSupa(store) {
     return (rows || []).map(r => r.id);
   }
 
+  /* ── 消した記録の行をサーバーから消す（墓標 deletedSessions に載っているID） ── */
+  async function deleteSessionRows(ids) {
+    for (let i = 0; i < (ids || []).length; i += 100) {
+      const list = ids.slice(i, i + 100).map(id => `"${String(id).replace(/"/g, '')}"`).join(',');
+      await rest(`tatsujin_sessions?user_id=eq.${uid()}&id=in.(${encodeURIComponent(list)})`, {
+        method: 'DELETE', prefer: 'return=minimal',
+      });
+    }
+  }
+
   /* ── 分野の削除・改名をセッション行にも反映 ── */
   async function deleteFieldRows(field) {
     await rest(`tatsujin_sessions?user_id=eq.${uid()}&field=eq.${encodeURIComponent(field)}`, {
@@ -328,8 +366,8 @@ function createSupa(store) {
 
   return {
     signUp, signIn, signOut, signedIn, currentUser, refresh,
-    pull, pushState, uploadSessions, upsertLive, deleteFieldRows, renameFieldRows,
-    fetchSessionIds,
+    pull, pullWithMeta, pushState, uploadSessions, upsertLive, deleteFieldRows, renameFieldRows,
+    fetchSessionIds, deleteSessionRows,
   };
 }
 

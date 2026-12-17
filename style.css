@@ -100,8 +100,9 @@ main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 
 /* ── 分野チップ ──────────────────────────────────────────────────────── */
 .chips {
+  /* 横スクロールだと画面の外の分野に気づけなかったので、折り返して全部見せる */
   display: flex; gap: 8px;
-  overflow-x: auto;
+  flex-wrap: wrap;
   padding-bottom: 6px;
   margin-bottom: 12px;
   scrollbar-width: none;
@@ -287,3 +288,10 @@ main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
   text-align: center;
 }
 #toast.show { opacity: 1; }
+
+/* 履歴の1件ごとの操作（時間を直す・削除） */
+.srow-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:6px; }
+.srow-actions .btn { min-height:34px; }
+.srow-field { color: var(--text); font-family: 'Cinzel', serif; margin-right: 4px; }
+.chip-f.all { font-family: inherit; }
+.hist-more { width:100%; margin-top:10px; }

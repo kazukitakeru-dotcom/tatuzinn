@@ -91,6 +91,8 @@ function uid() {
        }
      },
      deletedFields: { <分野名>: 削除時刻 },   // 端末間マージ用の墓標
+     deletedSessions: { <セッションID>: 削除時刻 },  // 記録1件の削除（止め忘れなど）の墓標
+       セッションの editedAt は「時間を直した時刻」。両方にあるときは大きい方を採る
      renames: { <旧分野名>: { to, at } },     // 改名の履歴（保存済みの記録を追跡するため）
      live:  { <devId>: { field, startedAt, updatedAt, active } },  // 記録中の端末
      updatedAt
@@ -112,6 +114,7 @@ function createDefaultData() {
     devices: {},
     fields,
     deletedFields: {},
+    deletedSessions: {},
     renames: {},
     live: {},
     updatedAt: Date.now(),
@@ -135,13 +138,16 @@ function normalizeField(f, order) {
     const hours = Number(s.hours);
     if (!Number.isFinite(hours) || hours <= 0) return;
     seen.add(s.id);
-    out.sessions.push({
+    const row = {
       id: String(s.id),
       start: Number(s.start) || 0,
       end:   Number(s.end) || 0,
       hours,
       dev:   String(s.dev || '?'),
-    });
+    };
+    const ed = Number(s.editedAt);
+    if (ed > 0) row.editedAt = ed;
+    out.sessions.push(row);
   });
   out.sessions.sort((a, b) => b.start - a.start);
   return out;
@@ -154,6 +160,7 @@ function normalizeData(d) {
     devices: {},
     fields: {},
     deletedFields: {},
+    deletedSessions: {},
     renames: {},
     live: {},
     updatedAt: Number(d.updatedAt) || Date.now(),
@@ -169,6 +176,14 @@ function normalizeData(d) {
   Object.entries(d.deletedFields || {}).forEach(([name, ts]) => {
     const v = Number(ts);
     if (v > 0) out.deletedFields[name] = v;
+  });
+  Object.entries(d.deletedSessions || {}).forEach(([id, ts]) => {
+    const v = Number(ts);
+    if (v > 0) out.deletedSessions[id] = v;
+  });
+  // 消した記録は、どこから来ても数えない
+  Object.values(out.fields).forEach(f => {
+    f.sessions = f.sessions.filter(s => !out.deletedSessions[s.id]);
   });
   Object.entries(d.live || {}).forEach(([id, l]) => {
     if (!l || !l.field || !l.startedAt) return;
@@ -363,6 +378,36 @@ function stopSession(data, deviceId) {
   return session;
 }
 
+/* 記録1件を消す（止め忘れなど）。他の端末に伝えるため墓標を残す */
+function deleteSessionFrom(data, id) {
+  let found = null;
+  Object.values(data.fields || {}).forEach(f => {
+    const i = f.sessions.findIndex(s => s.id === id);
+    if (i >= 0) { found = f.sessions[i]; f.sessions.splice(i, 1); }
+  });
+  if (!found) return { ok: false, error: '記録が見つかりません' };
+  if (!data.deletedSessions) data.deletedSessions = {};
+  data.deletedSessions[id] = Date.now();
+  data.updatedAt = Date.now();
+  return { ok: true, session: found };
+}
+
+/* 記録1件の時間を直す（開始はそのまま、終了を開始＋時間にする） */
+function editSessionHours(data, id, hours) {
+  hours = Number(hours);
+  if (!Number.isFinite(hours) || hours <= 0) return { ok: false, error: '0より大きい時間を入れてください' };
+  for (const [name, f] of Object.entries(data.fields || {})) {
+    const s = f.sessions.find(x => x.id === id);
+    if (!s) continue;
+    s.hours = hours;
+    s.end = s.start + Math.round(hours * 3_600_000);
+    s.editedAt = Date.now();
+    data.updatedAt = Date.now();
+    return { ok: true, session: s, field: name };
+  }
+  return { ok: false, error: '記録が見つかりません' };
+}
+
 function addFieldTo(data, name) {
   name = String(name || '').trim();
   if (!name) return { ok: false, error: '名前を入力してください' };
@@ -425,10 +470,18 @@ function mergeData(a, b) {
     devices: {},
     fields: {},
     deletedFields: {},
+    deletedSessions: {},
     renames: {},
     live: {},
     updatedAt: Math.max(a.updatedAt || 0, b.updatedAt || 0),
   };
+
+  // 記録の墓標: 和集合（新しい方の時刻）
+  [a, b].forEach(src => {
+    Object.entries(src.deletedSessions || {}).forEach(([id, ts]) => {
+      out.deletedSessions[id] = Math.max(out.deletedSessions[id] || 0, ts);
+    });
+  });
 
   // 改名の履歴: 同じ旧名なら新しい方を採用
   [a, b].forEach(src => {
@@ -467,8 +520,17 @@ function mergeData(a, b) {
       if (!f) return;
       Object.entries(f.legacy).forEach(([dev, h]) => { legacy[dev] = Math.max(legacy[dev] || 0, h); });
     });
+    // 同じIDは b を優先。ただし時間を直した記録（editedAt）は、直した時刻が新しい方を採る
     const byId = new Map();
-    [fa, fb].forEach(f => { if (f) f.sessions.forEach(s => byId.set(s.id, s)); });
+    [fa, fb].forEach(f => {
+      if (!f) return;
+      f.sessions.forEach(s => {
+        if (out.deletedSessions[s.id]) return;
+        const cur = byId.get(s.id);
+        if (cur && (cur.editedAt || 0) > (s.editedAt || 0)) return;
+        byId.set(s.id, s);
+      });
+    });
     const sessions = [...byId.values()].sort((x, y) => y.start - x.start);
 
     // 墓標より後に「本人が作り直した」か「記録が付いた」場合だけ復活させる。
@@ -518,6 +580,7 @@ if (typeof module !== 'undefined' && module.exports) {
     activeDeviceIds, deviceName, orderedFieldNames, liveEntries, resolveFieldName,
     fieldLiveHours, fieldLiveByDevice,
     touchDevice, startSession, heartbeat, stopSession, isRunningOn,
+    deleteSessionFrom, editSessionHours,
     addFieldTo, deleteFieldFrom, renameFieldIn, mergeData,
   };
 }

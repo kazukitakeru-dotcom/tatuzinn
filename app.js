@@ -14,6 +14,8 @@ let tickTimer = null;
 let confirmDeleteField = null;
 let editingField = null;
 let syncing = false;
+let histAll = false;      // 履歴タブで「全分野」を見ているか
+let histLimit = 200;      // 全分野のときに一度に出す件数
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
@@ -33,6 +35,7 @@ function defaultSettings() {
     auth: null,        // 旧: Supabase のログイン状態。今は localStorage の sb_session_v1（他アプリと共通）
     pending: [],       // まだ送れていないセッション
     pendingOps: [],    // まだ送れていない分野の改名・削除
+    pendingEdits: [],  // 時間を直したが、まだ送れていない記録のID
   };
 }
 
@@ -43,10 +46,19 @@ function loadSettings() {
   if (!settings.deviceId) settings.deviceId = 'mb-' + uid();
   if (!Array.isArray(settings.pending))    settings.pending = [];
   if (!Array.isArray(settings.pendingOps)) settings.pendingOps = [];
+  if (!Array.isArray(settings.pendingEdits)) settings.pendingEdits = [];
   saveSettings();
 }
 function saveSettings() {
-  try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {}
+  try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) { saveFailed(e); }
+}
+
+/* 保存に失敗したら知らせる（以前は黙って捨てていたので、容量不足などで記録が残らなくても気づけなかった） */
+let saveFailedAt = 0;
+function saveFailed(e) {
+  if (Date.now() - saveFailedAt < 10000) return;   // 続けて出さない
+  saveFailedAt = Date.now();
+  try { toast('端末に保存できませんでした。空き容量を確認し、書出タブの JSON で控えを取ってください'); } catch (_) {}
 }
 
 /* Supabase（わんにゃんメモリーと同じプロジェクト）
@@ -141,7 +153,29 @@ function loadData() {
   touchDevice(data, settings.deviceId, settings.deviceName);
 }
 function saveData() {
-  try { localStorage.setItem(DATA_KEY, JSON.stringify(data)); } catch (e) {}
+  try { localStorage.setItem(DATA_KEY, JSON.stringify(data)); } catch (e) { saveFailed(e); }
+}
+
+/* 時間を直した記録（pendingEdits）を、分野名を添えて集める */
+function editedSessions(d, ids) {
+  const want = new Set(ids || []);
+  const out = [];
+  if (!want.size) return out;
+  Object.entries((d && d.fields) || {}).forEach(([name, f]) => {
+    (f.sessions || []).forEach(s => {
+      if (want.has(s.id)) out.push({ id: s.id, field: name, start: s.start, end: s.end, hours: s.hours, dev: s.dev });
+    });
+  });
+  return out;
+}
+
+/* 自分の「いま記録中」は自分が一番よく知っている。読み込んだ側で上書きさせない
+   （端末の時計がずれていると、止めた直後に「まだ記録中」に戻ることがある） */
+function mergeKeepingMyLive(local, remote) {
+  const mine = local && local.live && local.live[me()] ? { ...local.live[me()] } : null;
+  const out = mergeData(local, remote);
+  if (mine && (!mine.active || out.fields[mine.field])) out.live[me()] = mine;
+  return out;
 }
 
 /* ── トースト ────────────────────────────────────────────────────────── */
@@ -151,7 +185,7 @@ function toast(text) {
   el.textContent = text;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => el.classList.remove('show'), text.length > 30 ? 5000 : 2200);
 }
 function msg(id, text, ok) {
   const el = $(id);
@@ -167,7 +201,7 @@ function setSyncUI(state, text) {
   const btn = $('sync-btn'), line = $('sync-line');
   btn.className = state === 'syncing' ? 'busy' : state === 'error' ? 'err' : state === 'ok' ? 'ok' : '';
   line.className = state === 'error' ? 'err' : '';
-  const n = settings.pending.length + settings.pendingOps.length;
+  const n = settings.pending.length + settings.pendingOps.length + settings.pendingEdits.length;
   line.textContent = text + (n && state !== 'syncing' ? `（未送信 ${n}件）` : '');
 }
 
@@ -188,18 +222,46 @@ async function doSync(push) {
         settings.pendingOps.shift();
         saveSettings();
       }
+    }
+
+    // 先に読んで合わせてから送る。
+    // 以前は「送ってから読む」順で、分野の構造を丸ごと上書きしていたため、
+    // 他の端末で足した・消した・改名した分野が、こちらの古い構造でいったん消されていた。
+    // 書き込みは「読んだ時刻のままなら」の条件付き。間に他の端末が書いていたら読み直す（最大3回）。
+    for (let tries = 0; ; tries++) {
+      const { data: remote, stateAt } = await supa.pullWithMeta();
+      data = mergeKeepingMyLive(data, remote);
+      saveData();
+      if (!push) break;
+
+      const remoteIds = await supa.fetchSessionIds();
+      // 消した記録の行がサーバーに残っていれば消す（古い版の端末が送り直した分も）
+      const tomb = data.deletedSessions || {};
+      const stale = remoteIds.filter(id => tomb[id]);
+      if (stale.length) await supa.deleteSessionRows(stale);
       // 送信漏れの拾い直し。
       // 送信待ちキューに入った分しか送っていなかったので、ログインする前に記録した
       // セッションが永久に上がらなかった。サーバーにあるIDと突き合わせて、
       // 足りないものを毎回送り直す。同じIDは上書きされるだけなので重複しない。
-      await supa.uploadSessions(missingSessions(data, await supa.fetchSessionIds()));
+      const missing = missingSessions(data, remoteIds.filter(id => !tomb[id]));
+      const have = new Set(missing.map(x => x.id));
+      const edits = editedSessions(data, settings.pendingEdits).filter(x => !have.has(x.id));
+      await supa.uploadSessions(missing.concat(edits));
+      // 送り終えた修正は印を外す（以後はサーバーの値と同じなので、別の端末の新しい修正を受け入れられる）
+      if (edits.length) {
+        const sent = new Set(edits.map(x => x.id));
+        Object.values(data.fields).forEach(f => f.sessions.forEach(x => { if (sent.has(x.id)) delete x.editedAt; }));
+      }
       settings.pending = [];
+      settings.pendingEdits = [];
       saveSettings();
-      await supa.pushState(data);
-      await supa.upsertLive(me(), settings.deviceName, (data.live || {})[me()]);
-    }
+      saveData();
 
-    data = mergeData(data, await supa.pull());
+      if (await supa.pushState(data, stateAt)) break;
+      if (tries >= 2) throw new Error('他の端末と同時に更新されました。少し待ってもう一度同期してください');
+    }
+    if (push) await supa.upsertLive(me(), settings.deviceName, (data.live || {})[me()]);
+
     if (!data.fields[settings.currentField]) {
       settings.currentField = orderedFieldNames(data)[0] || '';
     }
@@ -289,11 +351,28 @@ function renderChips(containerId) {
   c.innerHTML = '';
   const running = {};
   Object.values(data.live || {}).forEach(l => { if (l.active) running[l.field] = true; });
+  const forHistory = containerId === 'hist-chips';
+  if (forHistory) {
+    // 履歴タブだけ「全分野」。選んでも記録する分野は変わらない
+    const b = document.createElement('button');
+    b.className = 'chip-f all' + (histAll ? ' on' : '');
+    b.textContent = '全分野';
+    b.addEventListener('click', () => { histAll = true; histLimit = 200; renderChips('hist-chips'); renderHistory(); });
+    c.appendChild(b);
+  }
   orderedFieldNames(data).forEach(name => {
     const b = document.createElement('button');
-    b.className = 'chip-f' + (name === curField() ? ' on' : '') + (iAmRunning() && name !== curField() ? ' locked' : '');
+    const on = name === curField() && !(forHistory && histAll);
+    b.className = 'chip-f' + (on ? ' on' : '') + (iAmRunning() && name !== curField() ? ' locked' : '');
     b.innerHTML = (running[name] ? '<span class="dot">●</span>' : '') + esc(name);
-    b.addEventListener('click', () => switchField(name));
+    b.addEventListener('click', () => {
+      if (forHistory && histAll) {
+        if (name !== curField() && iAmRunning()) return;
+        histAll = false;
+        if (name === curField()) { renderChips('hist-chips'); renderHistory(); return; }
+      }
+      switchField(name);
+    });
     c.appendChild(b);
   });
 }
@@ -370,21 +449,96 @@ function renderSummary() {
 }
 
 function renderHistory() {
-  const name = curField();
-  const f = data.fields[name];
-  if (!f) return;
-  const sessions = [...f.sessions].sort((a, b) => b.start - a.start);
-  $('hist-title').textContent = `${name} — ${sessions.length}件`;
-  $('hist-devline').innerHTML = devFoldHTML(fieldByDevice(f));
-  $('hist-list').innerHTML = sessions.length
-    ? sessions.map(s => `
-        <div class="srow">
+  let sessions, shown;
+  if (histAll) {
+    sessions = [];
+    Object.entries(data.fields).forEach(([name, f]) => f.sessions.forEach(s => sessions.push({ s, name })));
+    sessions.sort((a, b) => b.s.start - a.s.start);
+    $('hist-title').textContent = `全分野 — ${sessions.length}件`;
+    $('hist-devline').innerHTML = devFoldHTML(totalByDevice(data));
+    shown = sessions.slice(0, histLimit);
+  } else {
+    const name = curField();
+    const f = data.fields[name];
+    if (!f) return;
+    sessions = [...f.sessions].sort((a, b) => b.start - a.start).map(s => ({ s, name }));
+    $('hist-title').textContent = `${name} — ${sessions.length}件`;
+    $('hist-devline').innerHTML = devFoldHTML(fieldByDevice(f));
+    shown = sessions;
+  }
+  const list = $('hist-list');
+  list.innerHTML = sessions.length
+    ? shown.map(({ s, name }) => `
+        <div class="srow" data-id="${esc(s.id)}">
           <div class="srow-top">
-            <span>${formatDate(s.start)} ${devChip(s.dev)}</span>
+            <span>${histAll ? `<span class="srow-field">${esc(name)}</span>` : ''}${formatDate(s.start)} ${devChip(s.dev)}</span>
             <span style="color:var(--gold);">${formatDuration(Math.round(s.hours * 3600))}</span>
           </div>
-        </div>`).join('')
+          <div class="srow-actions">
+            <button class="btn btn-sm" data-a="edit-session">時間を直す</button>
+            <button class="btn btn-red" data-a="delete-session">削除</button>
+          </div>
+        </div>`).join('') +
+      (shown.length < sessions.length ? `<button class="btn btn-sm hist-more" id="hist-more">さらに表示（残り${sessions.length - shown.length}件）</button>` : '')
     : '<div style="color:var(--dim);text-align:center;padding:20px 0;">履歴なし</div>';
+  list.querySelectorAll('[data-a]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.closest('.srow').dataset.id;
+      if (btn.dataset.a === 'edit-session') doEditSession(id);
+      else doDeleteSession(id);
+    });
+  });
+  const more = $('hist-more');
+  if (more) more.addEventListener('click', () => { histLimit += 200; renderHistory(); });
+}
+
+function findSession(id) {
+  for (const [name, f] of Object.entries(data.fields)) {
+    const s = f.sessions.find(x => x.id === id);
+    if (s) return { s, name };
+  }
+  return null;
+}
+
+const SYNC_NOTE = () => syncEnabled() ? '\n\n同期中なので、PC など同じアカウントのすべての端末とクラウドからも消えます。' : '';
+
+function doDeleteSession(id) {
+  const hit = findSession(id);
+  if (!hit) return;
+  const { s, name } = hit;
+  if (!confirm(`この記録を削除しますか？\n\n${name}　${formatDate(s.start)} から ${formatDuration(Math.round(s.hours * 3600))}（${deviceName(data, s.dev)}）${SYNC_NOTE()}`)) return;
+  const r = deleteSessionFrom(data, id);
+  if (!r.ok) { toast(r.error); return; }
+  settings.pending = settings.pending.filter(x => x.id !== id);
+  settings.pendingEdits = settings.pendingEdits.filter(x => x !== id);
+  saveSettings(); saveData(); renderAll(); schedulePush();
+  toast('削除しました');
+}
+
+/* 分で聞いて、0より大きい値を時間で返す。やめたら null */
+function askMinutes(message, defMin) {
+  for (;;) {
+    const v = prompt(message, String(defMin));
+    if (v === null) return null;
+    const m = Number(String(v).replace(/[^\d.]/g, ''));
+    if (Number.isFinite(m) && m > 0) return m;
+    alert('1以上の分数を数字で入れてください');
+  }
+}
+
+function doEditSession(id) {
+  const hit = findSession(id);
+  if (!hit) return;
+  const { s, name } = hit;
+  const cur = Math.max(1, Math.round(s.hours * 60));
+  const m = askMinutes(`${name}　${formatDate(s.start)} からの記録\n実際に作業した時間を「分」で入れてください（今は ${cur}分）`, cur);
+  if (m === null) return;
+  const r = editSessionHours(data, id, m / 60);
+  if (!r.ok) { toast(r.error); return; }
+  if (!settings.pendingEdits.includes(id)) settings.pendingEdits.push(id);
+  settings.pending.forEach(x => { if (x.id === id) { x.hours = r.session.hours; x.end = r.session.end; } });
+  saveSettings(); saveData(); renderAll(); schedulePush();
+  toast(`${formatDuration(Math.round(r.session.hours * 3600))} に直しました`);
 }
 
 function renderFieldsList() {
@@ -416,8 +570,9 @@ function renderFieldsList() {
     }
     if (isConf) {
       extra = `<div class="confirm-zone">
-        <span>削除するとこの分野の記録は消えます。</span>
-        <button class="btn btn-red" data-a="confirm-delete">はい</button>
+        <span>削除すると「${esc(name)}」の記録 ${fieldSessionCount(f)}件・${formatHours(h)} がすべて消えます。${syncEnabled() ? 'ログイン中なので、PC など同じアカウントのすべての端末とクラウドからも消えます。' : ''}元に戻せないので、心配なら先に控えを取ってください。</span>
+        <button class="btn btn-sm" data-a="export-before-delete">控えを取る（JSON）</button>
+        <button class="btn btn-red" data-a="confirm-delete">削除する</button>
         <button class="btn btn-sm" data-a="cancel-delete">やめる</button></div>`;
     }
 
@@ -442,6 +597,7 @@ function renderFieldsList() {
         else if (a === 'cancel-delete') { confirmDeleteField = null; renderFieldsList(); }
         else if (a === 'cancel-edit')   { editingField = null; renderFieldsList(); }
         else if (a === 'confirm-delete') doDeleteField(name);
+        else if (a === 'export-before-delete') exportJson();
         else if (a === 'save-edit')     { const i = $('edit-inp'); if (i) doRenameField(name, i.value.trim()); }
       });
     });
@@ -486,10 +642,25 @@ function handleStart() {
   saveData(); renderAll(); schedulePush();
 }
 
+const LONG_SESSION_H = 4;   // これより長いと止め忘れを疑って聞く
+
 function handleStop() {
   if (!iAmRunning()) return;
   const field = data.live[me()].field;
+  const elapsedH = (Date.now() - data.live[me()].startedAt) / 3_600_000;
+  let fixMin = null;
+  if (elapsedH > LONG_SESSION_H) {
+    // 止め忘れたまま何時間も経つと、そのまま記録されて消せなかった
+    const full = Math.round(elapsedH * 60);
+    fixMin = askMinutes(`${formatDuration(Math.round(elapsedH * 3600))} 経っています。止め忘れていませんか？\n\n実際に作業した時間を「分」で入れてください。そのままでよければ OK。\nキャンセルすると記録を続けます。`, full);
+    if (fixMin === null) return;
+    if (fixMin >= full) fixMin = null;
+  }
   const s = stopSession(data, me());
+  if (s && fixMin !== null) {
+    s.hours = fixMin / 60;
+    s.end = s.start + Math.round(fixMin * 60000);
+  }
   if (s) queueSession(field, s);
   saveData(); renderAll(); schedulePush();
   if (s) toast(`${formatDuration(Math.round(s.hours * 3600))} 記録しました`);
@@ -570,10 +741,11 @@ $('btn-obs-copy').addEventListener('click', async () => {
 });
 
 /* ── JSON ────────────────────────────────────────────────────────────── */
-$('btn-json-export').addEventListener('click', async () => {
+async function exportJson() {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   await shareOrDownload(blob, `tatsujin_${stamp()}.json`);
-});
+}
+$('btn-json-export').addEventListener('click', exportJson);
 
 $('btn-json-import').addEventListener('click', () => $('json-file').click());
 $('json-file').addEventListener('change', async e => {
@@ -610,7 +782,7 @@ function renderSettingsInputs() {
   if (!supa.signedIn() && !$('auth-email').value) {
     $('auth-email').value = localStorage.getItem(LAST_EMAIL_KEY) || '';
   }
-  $('pending-count').textContent = settings.pending.length + settings.pendingOps.length;
+  $('pending-count').textContent = settings.pending.length + settings.pendingOps.length + settings.pendingEdits.length;
 }
 
 $('btn-save-device').addEventListener('click', () => {
